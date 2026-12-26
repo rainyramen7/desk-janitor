@@ -56,4 +56,25 @@ struct RuleParserTests {
         let spec = try RuleParser.parse("Move screenshots older than 1 day to ~/Pictures/Screenshots/{YYYY-MM}").get()
         #expect(spec.summary == "Screenshots • older than 1 day → ~/Pictures/Screenshots/{YYYY-MM}")
     }
+
+    @Test func rejectsNonFiniteAndHugeAgesWithoutCrashing() {
+        for bad in [
+            "Move screenshots older than inf days to ~/Pictures",
+            "Move screenshots older than nan days to ~/Pictures",
+            "Move screenshots older than 1e30 days to ~/Pictures"
+        ] {
+            let result = RuleParser.parse(bad)
+            if case .success(let spec) = result {
+                Issue.record("Expected parse error for '\(bad)', got \(spec)")
+            }
+        }
+    }
+
+    @Test func handlesUnicodeCaseExpansionInSplitOnLastKeyword() throws {
+        // Capital Turkish dotted I (İ) expands in UTF-8 when lowercased
+        let spec = try RuleParser.parse("Move PDFs containing \"İstanbul\" to ~/Documents/İstanbul").get()
+        #expect(spec.target == .pdfs)
+        #expect(spec.conditions == [.filenameContains("İstanbul")])
+        #expect(spec.action == .move(destination: "~/Documents/İstanbul"))
+    }
 }

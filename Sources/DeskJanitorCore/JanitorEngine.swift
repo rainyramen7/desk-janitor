@@ -1,9 +1,16 @@
 import Darwin
 import Foundation
 
+public enum FileExistence: Equatable, Sendable {
+    case exists
+    case missing
+    case permissionDenied
+}
+
 public protocol FileOperations: Sendable {
     func listFiles(in folderURL: URL) throws -> [FileMetadata]
     func fileExists(at url: URL) -> Bool
+    func fileExistence(at url: URL) -> FileExistence
     func createDirectoryIfNeeded(at url: URL) throws
     func moveItem(at src: URL, to dst: URL) throws
     func trashItem(at src: URL) throws -> URL
@@ -29,9 +36,9 @@ public struct LiveFileOperations: FileOperations {
 
         return urls.compactMap { url -> FileMetadata? in
             guard let values = try? url.resourceValues(forKeys: Set(keys)) else { return nil }
+            guard let modDate = values.contentModificationDate else { return nil }
             let isDir = values.isDirectory ?? false
             let isHidden = values.isHidden ?? url.lastPathComponent.hasPrefix(".")
-            let modDate = values.contentModificationDate ?? Date.distantPast
             let createDate = values.creationDate ?? modDate
             let isShot = ExtendedAttributes.hasAttribute(ExtendedAttributes.screenCaptureKey, at: url)
             let applied = ExtendedAttributes.appliedRuleIDs(at: url)
@@ -50,6 +57,17 @@ public struct LiveFileOperations: FileOperations {
 
     public func fileExists(at url: URL) -> Bool {
         FileManager.default.fileExists(atPath: url.path)
+    }
+
+    public func fileExistence(at url: URL) -> FileExistence {
+        var st = stat()
+        if lstat(url.path, &st) == 0 {
+            return .exists
+        }
+        if errno == EPERM || errno == EACCES {
+            return .permissionDenied
+        }
+        return .missing
     }
 
     public func createDirectoryIfNeeded(at url: URL) throws {
@@ -97,7 +115,11 @@ public final class JanitorEngine: Sendable {
         self.homeDirectory = homeDirectory
     }
 
-    public func dryRun(config: AppConfig, now: Date = Date()) -> [PlannedAction] {
+    public func dryRun(
+        config: AppConfig,
+        now: Date = Date(),
+        suppressedKeys: Set<String> = []
+    ) -> [PlannedAction] {
         let compiledRules: [(id: UUID, spec: RuleSpec)] = config.rules.compactMap { rule in
             guard rule.isEnabled else { return nil }
             guard case .success(let spec) = RuleParser.parse(rule.text) else { return nil }
@@ -118,6 +140,10 @@ public final class JanitorEngine: Sendable {
                 guard FileMatcher.isEligible(file, now: now) else { continue }
 
                 for (ruleId, spec) in compiledRules {
+                    let suppressionKey = "\(ruleId.uuidString)|\(file.url.standardizedFileURL.path)"
+                    if suppressedKeys.contains(suppressionKey) {
+                        continue
+                    }
                     guard FileMatcher.matches(file: file, ruleId: ruleId, spec: spec, now: now) else {
                         continue
                     }
@@ -196,8 +222,19 @@ public final class JanitorEngine: Sendable {
                     finalDestURL = uniqueDestURL
                 }
 
-                // Stamp rule UUID on resulting file to prevent re-match loops (best-effort on Trash)
-                try? fileOps.addAppliedRuleID(item.ruleId, at: finalDestURL)
+                // Stamp rule UUID on resulting file to prevent re-match loops (best-effort only for Trash)
+                if item.actionType == .trash {
+                    try? fileOps.addAppliedRuleID(item.ruleId, at: finalDestURL)
+                } else {
+                    do {
+                        try fileOps.addAppliedRuleID(item.ruleId, at: finalDestURL)
+                    } catch {
+                        errors.append(ActionFailure(
+                            sourcePath: finalDestURL.path,
+                            message: "File moved, but failed to stamp loop-prevention attribute: \(error.localizedDescription)"
+                        ))
+                    }
+                }
 
                 let record = ActionRecord(
                     batchId: batchId,
@@ -216,16 +253,27 @@ public final class JanitorEngine: Sendable {
         }
 
         if !applied.isEmpty {
-            var existing = (try? store.loadHistory()) ?? []
-            existing.insert(contentsOf: applied, at: 0)
-            try? store.saveHistory(existing)
+            do {
+                var existing = try store.loadHistory()
+                existing.insert(contentsOf: applied, at: 0)
+                try store.saveHistory(existing)
+            } catch {
+                errors.append(ActionFailure(
+                    sourcePath: store.historyURL.path,
+                    message: "Actions completed, but failed to update history log: \(error.localizedDescription)"
+                ))
+            }
         }
 
         return ExecutionResult(batchId: batchId, applied: applied, errors: errors)
     }
 
-    public func runSweep(config: AppConfig, now: Date = Date()) -> ExecutionResult {
-        let planned = dryRun(config: config, now: now)
+    public func runSweep(
+        config: AppConfig,
+        now: Date = Date(),
+        suppressedKeys: Set<String> = []
+    ) -> ExecutionResult {
+        let planned = dryRun(config: config, now: now, suppressedKeys: suppressedKeys)
         return execute(planned: planned, now: now)
     }
 
@@ -249,15 +297,29 @@ public final class JanitorEngine: Sendable {
         let destURL = URL(fileURLWithPath: record.destinationPath)
         let srcURL = URL(fileURLWithPath: record.sourcePath)
 
-        guard fileOps.fileExists(at: destURL) else {
+        switch fileOps.fileExistence(at: destURL) {
+        case .exists:
+            break
+        case .permissionDenied:
+            if record.actionType == .trash {
+                return .failure(.fullDiskAccessRequired(trashPath: record.destinationPath))
+            }
+            return .failure(.ioFailure("Permission denied accessing \(record.destinationPath)."))
+        case .missing:
             return .failure(.destinationMissing(record.destinationPath))
         }
+
         guard !fileOps.fileExists(at: srcURL) else {
             return .failure(.sourceOccupied(record.sourcePath))
         }
 
         do {
             try fileOps.createDirectoryIfNeeded(at: srcURL.deletingLastPathComponent())
+        } catch {
+            return .failure(.ioFailure("Could not recreate parent folder: \(error.localizedDescription)"))
+        }
+
+        do {
             try fileOps.moveItem(at: destURL, to: srcURL)
         } catch {
             if record.actionType == .trash && isPermissionError(error) {

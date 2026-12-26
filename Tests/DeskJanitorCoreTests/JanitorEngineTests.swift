@@ -230,19 +230,128 @@ struct JanitorEngineTests {
         #expect(FileManager.default.fileExists(atPath: s1.path))
         #expect(FileManager.default.fileExists(atPath: s2.path))
     }
+
+    @Test func trashUndoMapsPermissionDeniedExistenceProbeToFullDiskAccessRequired() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = PersistenceStore(baseDirectory: root.appendingPathComponent("Store"))
+        let trashPath = "/Users/tester/.Trash/locked.dmg"
+        let record = ActionRecord(
+            id: UUID(),
+            batchId: UUID(),
+            timestamp: Date(),
+            ruleId: UUID(),
+            ruleSummary: "Installers → Trash",
+            actionType: .trash,
+            sourcePath: "/Users/tester/Downloads/locked.dmg",
+            destinationPath: trashPath,
+            status: .applied
+        )
+        try store.saveHistory([record])
+
+        let deniedOps = MockFileOperations(
+            existingPaths: [],
+            permissionDeniedPaths: [trashPath],
+            moveError: nil
+        )
+        let engine = JanitorEngine(store: store, fileOps: deniedOps, homeDirectory: root.path)
+        let res = engine.undo(recordId: record.id)
+        #expect(res == .failure(.fullDiskAccessRequired(trashPath: trashPath)))
+    }
+
+    @Test func executeDoesNotClobberCorruptedHistoryAndSurfacesError() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = PersistenceStore(baseDirectory: root.appendingPathComponent("Store"))
+        try FileManager.default.createDirectory(at: store.baseDirectory, withIntermediateDirectories: true)
+        let corrupted = "{ not valid json"
+        try Data(corrupted.utf8).write(to: store.historyURL)
+
+        let desktop = root.appendingPathComponent("Desktop")
+        let shot = desktop.appendingPathComponent("Screenshot 2026-12-24 at 1.00.00 PM.png")
+        try createAgedFile(at: shot, ageSeconds: 2 * 86_400)
+
+        let engine = JanitorEngine(store: store, homeDirectory: root.path)
+        let config = AppConfig(
+            watchedFolders: [desktop.path],
+            rules: [UserRule(text: "Move screenshots older than 1 day to ~/Pictures/Screenshots")],
+            isPaused: false,
+            sweepIntervalMinutes: 15
+        )
+        let result = engine.runSweep(config: config)
+        #expect(!result.errors.isEmpty)
+        #expect(try String(contentsOf: store.historyURL, encoding: .utf8) == corrupted)
+    }
+
+    @Test func nonTrashXattrStampFailureIsReportedAsError() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = PersistenceStore(baseDirectory: root.appendingPathComponent("Store"))
+        let src = root.appendingPathComponent("Desktop/Screenshot 2026-12-24 at 1.00.00 PM.png")
+        let dst = root.appendingPathComponent("Desktop/work-Screenshot 2026-12-24 at 1.00.00 PM.png")
+        let ops = MockFileOperations(
+            existingPaths: [src.path],
+            moveError: nil,
+            xattrError: NSError(domain: NSPOSIXErrorDomain, code: Int(ENOTSUP))
+        )
+        let engine = JanitorEngine(store: store, fileOps: ops, homeDirectory: root.path)
+        let planned = [PlannedAction(
+            ruleId: UUID(),
+            ruleSummary: "Screenshots → rename",
+            actionType: .rename,
+            sourcePath: src.path,
+            destinationPath: dst.path
+        )]
+        let result = engine.execute(planned: planned)
+        #expect(result.errors.count == 1)
+    }
+
+    @Test func suppressedKeysPreventWatcherSweepFromReapplyingAfterUndo() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let desktop = root.appendingPathComponent("Desktop")
+        let shot = desktop.appendingPathComponent("Screenshot 2026-12-24 at 1.00.00 PM.png")
+        try createAgedFile(at: shot, ageSeconds: 2 * 86_400)
+
+        let store = PersistenceStore(baseDirectory: root.appendingPathComponent("Store"))
+        let engine = JanitorEngine(store: store, homeDirectory: root.path)
+        let rule = UserRule(text: "Move screenshots older than 1 day to ~/Pictures/Screenshots")
+        let config = AppConfig(watchedFolders: [desktop.path], rules: [rule], isPaused: false, sweepIntervalMinutes: 15)
+
+        let run1 = engine.runSweep(config: config)
+        #expect(run1.applied.count == 1)
+        _ = engine.undo(recordId: run1.applied[0].id)
+
+        let suppressionKey = "\(rule.id.uuidString)|\(shot.standardizedFileURL.path)"
+        let watcherSweep = engine.runSweep(config: config, suppressedKeys: [suppressionKey])
+        #expect(watcherSweep.applied.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: shot.path))
+    }
 }
 
 private struct MockFileOperations: FileOperations {
     let existingPaths: Set<String>
+    var permissionDeniedPaths: Set<String> = []
     let moveError: Error?
+    var xattrError: Error? = nil
 
     func listFiles(in folderURL: URL) throws -> [FileMetadata] { [] }
     func fileExists(at url: URL) -> Bool { existingPaths.contains(url.path) }
+    func fileExistence(at url: URL) -> FileExistence {
+        if permissionDeniedPaths.contains(url.path) { return .permissionDenied }
+        return existingPaths.contains(url.path) ? .exists : .missing
+    }
     func createDirectoryIfNeeded(at url: URL) throws {}
     func moveItem(at src: URL, to dst: URL) throws {
         if let moveError { throw moveError }
     }
     func trashItem(at src: URL) throws -> URL { src }
-    func addAppliedRuleID(_ id: UUID, at url: URL) throws {}
+    func addAppliedRuleID(_ id: UUID, at url: URL) throws {
+        if let xattrError { throw xattrError }
+    }
     func removeAppliedRuleID(_ id: UUID, at url: URL) throws {}
 }

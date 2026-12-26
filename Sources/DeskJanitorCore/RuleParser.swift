@@ -192,7 +192,7 @@ public enum RuleParser {
             // 1. "older than <N> <unit>"
             if let afterOlder = stripLeadingPhrase("older than", from: remaining) {
                 let parts = afterOlder.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
-                guard parts.count >= 2, let count = Double(parts[0]), count > 0 else {
+                guard parts.count >= 2, let count = Double(parts[0]), count.isFinite, count > 0 else {
                     return .failure(.invalidCondition(remaining))
                 }
                 let unitRaw = String(parts[1]).lowercased()
@@ -205,7 +205,12 @@ public enum RuleParser {
                 default:
                     return .failure(.invalidCondition("older than \(parts[0]) \(parts[1])"))
                 }
-                conditions.append(.olderThan(count * multiplier))
+                let interval = count * multiplier
+                let maxInterval: TimeInterval = 100 * 365 * 86_400
+                guard interval.isFinite, interval <= maxInterval else {
+                    return .failure(.invalidCondition("older than \(parts[0]) \(parts[1])"))
+                }
+                conditions.append(.olderThan(interval))
                 remaining = parts.count == 3 ? String(parts[2]).trimmingCharacters(in: .whitespaces) : ""
                 continue
             }
@@ -273,8 +278,7 @@ public enum RuleParser {
     }
 
     private static func splitOnLastKeyword(_ keyword: String, in text: String) -> (String, String)? {
-        let lower = text.lowercased()
-        guard let range = lower.range(of: keyword.lowercased(), options: .backwards) else {
+        guard let range = text.range(of: keyword, options: [.backwards, .caseInsensitive]) else {
             return nil
         }
         let lhs = String(text[..<range.lowerBound])
@@ -336,6 +340,9 @@ public extension RuleSpec {
     }
 
     private static func formatDuration(_ seconds: TimeInterval) -> String {
+        guard seconds.isFinite, seconds > 0, seconds <= 100 * 365 * 86_400 else {
+            return "invalid duration"
+        }
         if seconds.truncatingRemainder(dividingBy: 7 * 86_400) == 0, seconds >= 7 * 86_400 {
             let w = Int(seconds / (7 * 86_400))
             return w == 1 ? "1 week" : "\(w) weeks"

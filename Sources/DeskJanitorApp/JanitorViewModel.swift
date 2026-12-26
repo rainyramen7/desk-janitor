@@ -17,13 +17,29 @@ final class JanitorViewModel {
     private let store: PersistenceStore
     private let engine: JanitorEngine
     private var watcher: FolderWatcher?
+    private var watcherSuppressedKeys: Set<String> = []
+    private var lastWatcherSignature: (folders: [String], isPaused: Bool, interval: Int)?
 
     init(store: PersistenceStore = PersistenceStore()) {
         self.store = store
         self.engine = JanitorEngine(store: store)
-        self.config = (try? store.loadConfig()) ?? AppConfig.defaultConfig()
-        self.history = (try? store.loadHistory()) ?? []
+        var initialError: String?
+        do {
+            self.config = try store.loadConfig()
+        } catch {
+            self.config = AppConfig.defaultConfig()
+            initialError = "Could not load config.json (\(error.localizedDescription)). Started paused with defaults; fix config.json or edit rules to overwrite."
+        }
+        do {
+            self.history = try store.loadHistory()
+        } catch {
+            self.history = []
+            if initialError == nil {
+                initialError = "Could not load history.json (\(error.localizedDescription))."
+            }
+        }
         self.hasFullDiskAccess = PermissionsHelper.hasFullDiskAccess()
+        self.errorBanner = initialError
 
         self.watcher = FolderWatcher(debounceSeconds: 2.0) { [weak self] in
             Task { @MainActor [weak self] in
@@ -58,6 +74,7 @@ final class JanitorViewModel {
     func executeDryRun() {
         guard let planned = dryRunPreview else { return }
         clearError()
+        watcherSuppressedKeys.removeAll()
         let result = engine.execute(planned: planned)
         dryRunPreview = nil
         handleExecutionResult(result)
@@ -70,6 +87,7 @@ final class JanitorViewModel {
     func runNow() {
         clearError()
         dryRunPreview = nil
+        watcherSuppressedKeys.removeAll()
         let result = engine.runSweep(config: config)
         handleExecutionResult(result)
     }
@@ -77,7 +95,9 @@ final class JanitorViewModel {
     func undo(record: ActionRecord) {
         clearError()
         switch engine.undo(recordId: record.id) {
-        case .success:
+        case .success(let updated):
+            let key = "\(updated.ruleId.uuidString)|\(URL(fileURLWithPath: updated.sourcePath).standardizedFileURL.path)"
+            watcherSuppressedKeys.insert(key)
             reloadHistory()
         case .failure(let error):
             handleUndoError(error)
@@ -88,6 +108,10 @@ final class JanitorViewModel {
         guard let batchId = latestAppliedBatchId else { return }
         clearError()
         let result = engine.undoBatch(batchId: batchId)
+        for updated in result.undone {
+            let key = "\(updated.ruleId.uuidString)|\(URL(fileURLWithPath: updated.sourcePath).standardizedFileURL.path)"
+            watcherSuppressedKeys.insert(key)
+        }
         reloadHistory()
         if let firstFailure = result.failures.first {
             handleUndoError(firstFailure.1)
@@ -95,6 +119,7 @@ final class JanitorViewModel {
     }
 
     func saveConfig() {
+        watcherSuppressedKeys.removeAll()
         do {
             try store.saveConfig(config)
         } catch {
@@ -173,7 +198,7 @@ final class JanitorViewModel {
 
     private func handleWatcherTrigger() {
         guard !config.isPaused else { return }
-        let result = engine.runSweep(config: config)
+        let result = engine.runSweep(config: config, suppressedKeys: watcherSuppressedKeys)
         handleExecutionResult(result)
     }
 
@@ -202,6 +227,15 @@ final class JanitorViewModel {
 
     private func syncWatcherState() {
         guard let watcher else { return }
+        let signature = (folders: config.watchedFolders, isPaused: config.isPaused, interval: config.sweepIntervalMinutes)
+        if let last = lastWatcherSignature,
+           last.folders == signature.folders,
+           last.isPaused == signature.isPaused,
+           last.interval == signature.interval {
+            return
+        }
+        lastWatcherSignature = signature
+
         if config.isPaused {
             watcher.stop()
         } else {

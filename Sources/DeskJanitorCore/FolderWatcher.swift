@@ -16,7 +16,7 @@ public final class FolderWatcher: @unchecked Sendable {
     }
 
     deinit {
-        stop()
+        stopLocked()
     }
 
     public func start(folders: [URL], sweepIntervalMinutes: Int) {
