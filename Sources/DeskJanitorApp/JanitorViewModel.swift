@@ -1,0 +1,215 @@
+import AppKit
+import DeskJanitorCore
+import Foundation
+import Observation
+
+@MainActor
+@Observable
+final class JanitorViewModel {
+    var config: AppConfig
+    var history: [ActionRecord]
+    var dryRunPreview: [PlannedAction]?
+    var errorBanner: String?
+    var fdaBlockedTrashPath: String?
+    var hasFullDiskAccess: Bool
+    var lastSweepDate: Date?
+
+    private let store: PersistenceStore
+    private let engine: JanitorEngine
+    private var watcher: FolderWatcher?
+
+    init(store: PersistenceStore = PersistenceStore()) {
+        self.store = store
+        self.engine = JanitorEngine(store: store)
+        self.config = (try? store.loadConfig()) ?? AppConfig.defaultConfig()
+        self.history = (try? store.loadHistory()) ?? []
+        self.hasFullDiskAccess = PermissionsHelper.hasFullDiskAccess()
+
+        self.watcher = FolderWatcher(debounceSeconds: 2.0) { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.handleWatcherTrigger()
+            }
+        }
+        syncWatcherState()
+    }
+
+    var latestAppliedBatchId: UUID? {
+        guard let latest = history.first, latest.status == .applied else { return nil }
+        let appliedInBatch = history.filter { $0.batchId == latest.batchId && $0.status == .applied }
+        return appliedInBatch.count > 1 ? latest.batchId : nil
+    }
+
+    var latestAppliedBatchCount: Int {
+        guard let batchId = latestAppliedBatchId else { return 0 }
+        return history.filter { $0.batchId == batchId && $0.status == .applied }.count
+    }
+
+    func togglePaused() {
+        config.isPaused.toggle()
+        saveConfig()
+        syncWatcherState()
+    }
+
+    func runDryRun() {
+        clearError()
+        dryRunPreview = engine.dryRun(config: config)
+    }
+
+    func executeDryRun() {
+        guard let planned = dryRunPreview else { return }
+        clearError()
+        let result = engine.execute(planned: planned)
+        dryRunPreview = nil
+        handleExecutionResult(result)
+    }
+
+    func dismissDryRun() {
+        dryRunPreview = nil
+    }
+
+    func runNow() {
+        clearError()
+        dryRunPreview = nil
+        let result = engine.runSweep(config: config)
+        handleExecutionResult(result)
+    }
+
+    func undo(record: ActionRecord) {
+        clearError()
+        switch engine.undo(recordId: record.id) {
+        case .success:
+            reloadHistory()
+        case .failure(let error):
+            handleUndoError(error)
+        }
+    }
+
+    func undoLastRun() {
+        guard let batchId = latestAppliedBatchId else { return }
+        clearError()
+        let result = engine.undoBatch(batchId: batchId)
+        reloadHistory()
+        if let firstFailure = result.failures.first {
+            handleUndoError(firstFailure.1)
+        }
+    }
+
+    func saveConfig() {
+        do {
+            try store.saveConfig(config)
+        } catch {
+            errorBanner = "Failed to save config: \(error.localizedDescription)"
+        }
+        syncWatcherState()
+    }
+
+    func addFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Watch Folder"
+        if panel.runModal() == .OK, let url = panel.url {
+            if !config.watchedFolders.contains(url.path) {
+                config.watchedFolders.append(url.path)
+                saveConfig()
+            }
+        }
+    }
+
+    func removeFolder(path: String) {
+        config.watchedFolders.removeAll { $0 == path }
+        saveConfig()
+    }
+
+    func addRule() {
+        config.rules.append(UserRule(text: "Move screenshots older than 1 day to ~/Pictures/Screenshots/{YYYY-MM}", isEnabled: true))
+        saveConfig()
+    }
+
+    func deleteRule(id: UUID) {
+        config.rules.removeAll { $0.id == id }
+        saveConfig()
+    }
+
+    func moveRule(id: UUID, offset: Int) {
+        guard let idx = config.rules.firstIndex(where: { $0.id == id }) else { return }
+        let target = idx + offset
+        guard config.rules.indices.contains(target) else { return }
+        let item = config.rules.remove(at: idx)
+        config.rules.insert(item, at: target)
+        saveConfig()
+    }
+
+    func refreshFDAStatus() {
+        hasFullDiskAccess = PermissionsHelper.hasFullDiskAccess()
+        if hasFullDiskAccess {
+            fdaBlockedTrashPath = nil
+        }
+    }
+
+    func openFullDiskAccessSettings() {
+        PermissionsHelper.openFullDiskAccessSettings()
+    }
+
+    func revealBlockedTrashItem() {
+        guard let path = fdaBlockedTrashPath else { return }
+        PermissionsHelper.revealInFinder(path: path)
+    }
+
+    func revealConfigInFinder() {
+        if !FileManager.default.fileExists(atPath: store.configURL.path) {
+            try? store.saveConfig(config)
+        }
+        PermissionsHelper.revealInFinder(path: store.configURL.path)
+    }
+
+    func clearError() {
+        errorBanner = nil
+        fdaBlockedTrashPath = nil
+    }
+
+    // MARK: - Private
+
+    private func handleWatcherTrigger() {
+        guard !config.isPaused else { return }
+        let result = engine.runSweep(config: config)
+        handleExecutionResult(result)
+    }
+
+    private func handleExecutionResult(_ result: ExecutionResult) {
+        lastSweepDate = Date()
+        if !result.applied.isEmpty {
+            reloadHistory()
+        }
+        if let firstError = result.errors.first {
+            let extra = result.errors.count > 1 ? " (+\(result.errors.count - 1) more)" : ""
+            errorBanner = "\(URL(fileURLWithPath: firstError.sourcePath).lastPathComponent): \(firstError.message)\(extra)"
+        }
+    }
+
+    private func handleUndoError(_ error: UndoError) {
+        errorBanner = error.localizedDescription
+        if case .fullDiskAccessRequired(let trashPath) = error {
+            fdaBlockedTrashPath = trashPath
+            hasFullDiskAccess = false
+        }
+    }
+
+    private func reloadHistory() {
+        history = (try? store.loadHistory()) ?? []
+    }
+
+    private func syncWatcherState() {
+        guard let watcher else { return }
+        if config.isPaused {
+            watcher.stop()
+        } else {
+            let urls = config.watchedFolders.map { path -> URL in
+                let expanded = (path as NSString).expandingTildeInPath
+                return URL(fileURLWithPath: expanded, isDirectory: true)
+            }
+            watcher.start(folders: urls, sweepIntervalMinutes: config.sweepIntervalMinutes)
+        }
+    }
+}
