@@ -10,13 +10,18 @@ swift build --disable-sandbox -c release
 APP_DIR="$ROOT_DIR/build/DeskJanitor.app"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
+RESOURCES_DIR="$CONTENTS_DIR/Resources"
 
 rm -rf "$APP_DIR"
-mkdir -p "$MACOS_DIR"
+mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 BIN_PATH="$(swift build --disable-sandbox -c release --show-bin-path)/DeskJanitorApp"
 cp "$BIN_PATH" "$MACOS_DIR/DeskJanitorApp"
 chmod +x "$MACOS_DIR/DeskJanitorApp"
+
+if [ -f "$ROOT_DIR/Resources/AppIcon.icns" ]; then
+    cp "$ROOT_DIR/Resources/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
+fi
 
 cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -27,6 +32,8 @@ cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
     <string>en</string>
     <key>CFBundleExecutable</key>
     <string>DeskJanitorApp</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.deskjanitor.app</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -52,5 +59,7 @@ cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
 </dict>
 </plist>
 EOF
+
+codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
 
 echo "Built app bundle: $APP_DIR"
