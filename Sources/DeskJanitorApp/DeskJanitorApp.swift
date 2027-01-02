@@ -5,8 +5,10 @@ struct DeskJanitorApp: App {
     private let viewModel = JanitorViewModel()
 
     var body: some Scene {
-        MenuBarExtra("DeskJanitor", systemImage: viewModel.config.isPaused ? "tray" : "sparkles.rectangle.stack") {
+        MenuBarExtra {
             MenuBarView(viewModel: viewModel)
+        } label: {
+            Image(nsImage: MenuBarIcon.broom(isWatching: !viewModel.config.isPaused))
         }
         .menuBarExtraStyle(.window)
 
